@@ -32,6 +32,9 @@ object VercelApiGenerator {
       |      "memory": 256
       |    }
       |  },
+      |  "rewrites": [
+      |    { "source": "/", "destination": "/api/v5" }
+      |  ],
       |  "headers": [
       |    {
       |      "source": "/api/(.*)",

@@ -1072,8 +1072,15 @@ class SecurityHardeningRobolectricTest {
     assertTrue(stealthRes is PyLockCipher.A9xUnlockResult.Success)
     assertEquals(sourcePy, String((stealthRes as PyLockCipher.A9xUnlockResult.Success).data.rawBytes, Charsets.UTF_8))
 
-    // Option 2: .A9X V11 Native Hardware Vault
+    // Option 2: .A9X V12 + V11 Native Hardware Vault
+    val a9xV12Bytes = PyLockCipher.encryptA9xV12Bytes(rawBytes, "demo.bin", masterKey, validityDays = 30)
+    assertTrue(PyLockCipher.isA9xV12Bytes(a9xV12Bytes, masterKey))
+    assertTrue(PyLockCipher.isA9xBytes(a9xV12Bytes, masterKey))
+    val a9xV12Out = PyLockCipher.tryUnlockA9xBytes(a9xV12Bytes, masterKey)
+    assertTrue(a9xV12Out != null && a9xV12Out.rawBytes.contentEquals(rawBytes))
+
     val a9xBytes = PyLockCipher.encryptA9xBytes(rawBytes, "demo.bin", masterKey, validityDays = 30)
+    assertTrue(PyLockCipher.isA9xV11Bytes(a9xBytes, masterKey))
     assertTrue(PyLockCipher.isA9xBytes(a9xBytes, masterKey))
     val a9xOut = PyLockCipher.tryUnlockA9xBytes(a9xBytes, masterKey)
     assertTrue(a9xOut != null && a9xOut.rawBytes.contentEquals(rawBytes))
@@ -1276,5 +1283,43 @@ class SecurityHardeningRobolectricTest {
     assertTrue(js.contains("allUsersCount"))
     assertTrue(js.contains("All Users & Cracks"))
     assertTrue(js.contains("Refresh All Users & Status"))
+  }
+
+  @Test
+  fun `admin login dialog and security tab hide builtin vercel url and user merge scales to 1500 devices`() {
+    fun locateUiFile(name: String): File = listOf(
+      File("src/main/java/com/example/ui/$name"),
+      File("app/src/main/java/com/example/ui/$name"),
+    ).first { it.isFile }
+
+    val loginText = locateUiFile("AdminLoginDialog.kt").readText()
+    assertFalse(loginText.contains("admin_login_vercel_url_input"))
+    assertFalse(loginText.contains("admin_browser_login_button"))
+    assertFalse(loginText.contains("initialVercelUrl"))
+    assertFalse(loginText.contains("onBrowserLoginClick"))
+
+    val securityText = locateUiFile("AdminSecurityTab.kt").readText()
+    assertTrue(securityText.contains("Shield Embedded Gateway (Hidden"))
+    assertTrue(securityText.contains("isBuiltinGatewayUrl"))
+
+    val largeUsers = List(1_500) { idx ->
+      val devId = "%064x".format(idx + 1)
+      val ts = com.example.firebase.AppTimestamp(java.util.Date(1_780_000_000_000L + idx * 1_000L))
+      com.example.firebase.AppUserRecord(
+        id = devId,
+        deviceId = devId,
+        deviceName = "Device #$idx",
+        appVersion = "5.0",
+        vipActive = idx % 3 == 0,
+        firstSeenAt = ts,
+        lastSeenAt = ts,
+      )
+    }
+    val mergedLarge = com.example.firebase.VipAndPresenceRepository.mergeAppUsersCumulative(
+      existing = largeUsers.take(1_000),
+      incoming = largeUsers.drop(500),
+    )
+    assertEquals(1_500, mergedLarge.size)
+    assertEquals("%064x".format(1_500), mergedLarge.first().deviceId)
   }
 }

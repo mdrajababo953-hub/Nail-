@@ -507,16 +507,11 @@ fun PyRunnerScreen() {
       isAuthInProgress = state.isAdminAuthInProgress,
       loginError = state.adminOnlineLoginError,
       lockoutStatus = state.adminLockoutStatus,
-      initialVercelUrl = viewModel.getEffectiveVercelEndpoint(),
       maxAttempts = VipAndPresenceRepository.MAX_ADMIN_LOGIN_ATTEMPTS,
       rgbSweepBrush = rgbSweepBrush,
       rgbAngle = rgbAngle,
       onClearError = viewModel::clearAdminOnlineLoginError,
       onSubmitOnlineLogin = viewModel::loginAdminWithOnlineCredentials,
-      onBrowserLoginClick = {
-        val url = viewModel.getEffectiveVercelEndpoint()
-        if (url.isNotBlank()) openSafeExternalUrl(url)
-      },
       onDismiss = viewModel::dismissAdminLoginDialog,
     )
   }

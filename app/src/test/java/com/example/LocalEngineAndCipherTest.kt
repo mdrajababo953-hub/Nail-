@@ -109,6 +109,39 @@ class LocalEngineAndCipherTest {
         validityDays = 0,
         nowEpochMs = nowMs,
       )
+      val a9xV12ProbeScript = """
+        import inspect, linecache
+        def secret_fn():
+            return "V12_HIDDEN_SECRET_VALUE"
+        blocked_inspect = False
+        try:
+            inspect.getsource(secret_fn)
+        except Exception:
+            blocked_inspect = True
+        lc = linecache.getlines(__file__)
+        print(f"V12_EXEC={secret_fn()}|INSPECT_BLOCKED={blocked_inspect}|LC_EMPTY={len(lc) == 0}")
+      """.trimIndent() + "\n"
+      val a9xV12Zip7d = PyLockCipher.encryptA9xV12Bytes(
+        rawBytes = zipBytes,
+        originalFileName = "bot_bundle_v12.zip",
+        masterKey32 = masterKey,
+        validityDays = 7,
+        nowEpochMs = nowMs,
+      )
+      val a9xV12Zero = PyLockCipher.encryptA9xV12Bytes(
+        rawBytes = a9xV12ProbeScript.toByteArray(Charsets.UTF_8),
+        originalFileName = "v12_probe.py",
+        masterKey32 = masterKey,
+        validityDays = 0,
+        nowEpochMs = nowMs,
+      )
+      assertTrue(PyLockCipher.isA9xV12Bytes(a9xV12Zip7d, masterKey))
+      assertTrue(PyLockCipher.isA9xBytes(a9xV12Zip7d, masterKey))
+      assertFalse(PyLockCipher.isA9xV11Bytes(a9xV12Zip7d, masterKey))
+      val v12Round = PyLockCipher.tryUnlockA9xBytes(a9xV12Zip7d, masterKey, nowMs + 1_000L)
+      assertTrue(v12Round != null && v12Round.rawBytes.contentEquals(zipBytes))
+      val v12Tampered = a9xV12Zip7d.copyOf().also { it[it.lastIndex] = (it[it.lastIndex].toInt() xor 0xFF).toByte() }
+      assertEquals(PyLockCipher.A9xUnlockResult.Invalid, PyLockCipher.tryUnlockA9xResult(v12Tampered, masterKey, nowMs + 1_000L))
       val forgedV7 = a9xZip7d.copyOf()
       val v7Tag = Mac.getInstance("HmacSHA256").apply {
         init(SecretKeySpec(masterKey, "HmacSHA256"))
@@ -220,6 +253,24 @@ class LocalEngineAndCipherTest {
             assert st_exp == "EXPIRED"
             st0, _, _ = eng._unlock_a9x_v11(a9x0, mk, ${nowMs} + 400 * 86400000)
             assert st0 == "OK"
+
+            # 1a-ii. Cross-verify Kotlin A9X V12 -> Python _unlock_a9x_v12 + RAM inspect/linecache shield
+            a9x_v12_7 = base64.b64decode(${jsonQuote(Base64.getEncoder().encodeToString(a9xV12Zip7d))})
+            a9x_v12_probe = base64.b64decode(${jsonQuote(Base64.getEncoder().encodeToString(a9xV12Zero))})
+            assert eng._is_a9x_v12(a9x_v12_7, mk) is True
+            assert eng._is_a9x_v11(a9x_v12_7, mk) is False
+            st12, dec12, name12 = eng._unlock_a9x_v12(a9x_v12_7, mk, ${nowMs} + 1000)
+            assert st12 == "OK" and name12 == "bot_bundle_v12.zip"
+            st12_exp, _, _ = eng._unlock_a9x_v12(a9x_v12_7, mk, ${nowMs} + 7 * 86400000)
+            assert st12_exp == "EXPIRED"
+            v12_tamp = bytearray(a9x_v12_7)
+            v12_tamp[-1] ^= 0xFF
+            st12_bad, _, _ = eng._unlock_a9x_v12(bytes(v12_tamp), mk, ${nowMs} + 1000)
+            assert st12_bad == "AUTH_ERROR"
+            sink_v12 = _Sink()
+            res_v12 = eng.execute_in_memory(9, workdir, a9x_v12_probe, "v12_probe.A9X", "", ${jsonQuote(shieldPwd)}, mk, "DIRECT_ASIA", "", [], sink_v12)
+            assert res_v12 == "EXIT:0", f"V12 probe failed: {res_v12} out={sink_v12.text()}"
+            assert "V12_EXEC=V12_HIDDEN_SECRET_VALUE|INSPECT_BLOCKED=True|LC_EMPTY=True" in sink_v12.text(), sink_v12.text()
 
             # 1b. Verify legacy V7 .A9X and V8/V9 stealth scripts are rejected, while ARLOCK01, ARAPP501, PYLOCK01 pass
             lv7_zip = base64.b64decode(${jsonQuote(Base64.getEncoder().encodeToString(legacyV7Zip))})

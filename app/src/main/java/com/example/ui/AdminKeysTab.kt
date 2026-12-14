@@ -90,13 +90,9 @@ internal fun AdminKeysTab(
   var filterMode by remember { mutableIntStateOf(0) }
   var searchQuery by remember { mutableStateOf("") }
   var lastCopiedId by remember { mutableStateOf<String?>(null) }
-  var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
-
-  LaunchedEffect(Unit) {
-    while (true) {
-      delay(1_000L)
-      nowMs = System.currentTimeMillis()
-    }
+  var visibleKeysLimit by remember { mutableIntStateOf(100) }
+  LaunchedEffect(filterMode, searchQuery) {
+    visibleKeysLimit = 100
   }
 
   val parsedDays = (daysText.toIntOrNull() ?: 0).coerceIn(0, 30)
@@ -121,6 +117,9 @@ internal fun AdminKeysTab(
         key.usedByDeviceName.contains(q, ignoreCase = true)
       passesFilter && passesSearch
     }
+  }
+  val pagedKeys = remember(filteredKeys, visibleKeysLimit) {
+    if (filteredKeys.size > visibleKeysLimit) filteredKeys.take(visibleKeysLimit) else filteredKeys
   }
 
   LazyColumn(
@@ -351,24 +350,13 @@ internal fun AdminKeysTab(
     }
 
     if (filteredKeys.isEmpty()) {
-      item(key = "no_keys_empty") {
+      item(key = "no_keys_empty", contentType = "empty_state") {
         Text("No VIP keys matching filter yet.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(vertical = 12.dp))
       }
     } else {
-      items(items = filteredKeys, key = { it.id }) { keyDoc ->
+      items(items = pagedKeys, key = { it.id }, contentType = { "vip_key_card" }) { keyDoc ->
         val statusColor = when { !keyDoc.active -> SignalCrimson; keyDoc.isSlotsExhausted -> SignalAmber; else -> NeonEmerald }
         val statusText = when { !keyDoc.active -> "OFF"; keyDoc.isSlotsExhausted -> "FULL"; else -> keyDoc.formattedDuration }
-        val createdMs = keyDoc.createdAt?.toDate()?.time ?: 0L
-        val remainingSec = if (createdMs > 0L) {
-          ((createdMs + keyDoc.effectiveHours * 3_600_000L - nowMs) / 1_000L).coerceAtLeast(0L)
-        } else {
-          -1L
-        }
-        val remainingLabel = when {
-          remainingSec < 0L -> null
-          remainingSec == 0L -> "EXPIRED"
-          else -> "${formatVipCountdown(remainingSec)} left"
-        }
         val quotaLabel = "${keyDoc.effectiveUsedCount}/${keyDoc.effectiveMaxUsers} Users · ${keyDoc.formattedDuration}"
 
         Surface(
@@ -394,18 +382,7 @@ internal fun AdminKeysTab(
                   Surface(color = statusColor.copy(alpha = 0.16f), shape = RoundedCornerShape(999.dp)) {
                     Text(statusText, style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.sp, fontWeight = FontWeight.Bold), color = statusColor, modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp))
                   }
-                  if (remainingLabel != null) {
-                    val timerColor = if (remainingSec == 0L) SignalCrimson else ElectricCyan
-                    Surface(color = timerColor.copy(alpha = 0.14f), shape = RoundedCornerShape(999.dp)) {
-                      Text(
-                        text = remainingLabel,
-                        fontFamily = JetBrainsMonoFamily,
-                        style = MaterialTheme.typography.labelSmall.copy(fontSize = 8.5.sp, fontWeight = FontWeight.Bold),
-                        color = timerColor,
-                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp),
-                      )
-                    }
-                  }
+                  KeyValidityCountdownPill(keyDoc = keyDoc)
                 }
                 val sub = buildString {
                   append(quotaLabel)
@@ -433,6 +410,26 @@ internal fun AdminKeysTab(
           }
         }
       }
+      if (filteredKeys.size > pagedKeys.size) {
+        item(key = "load_more_keys_footer", contentType = "load_more_footer") {
+          val remaining = filteredKeys.size - pagedKeys.size
+          OutlinedButton(
+            onClick = { visibleKeysLimit += 100 },
+            shape = RoundedCornerShape(999.dp),
+            border = BorderStroke(1.dp, ElectricCyan.copy(alpha = 0.65f)),
+            colors = ButtonDefaults.outlinedButtonColors(contentColor = ElectricCyan),
+            modifier = Modifier
+              .fillMaxWidth()
+              .padding(vertical = 8.dp)
+              .height(44.dp),
+          ) {
+            Text(
+              text = "Load +100 More Keys ($remaining remaining)",
+              style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+            )
+          }
+        }
+      }
     }
   }
 }
@@ -446,6 +443,34 @@ private fun DurationPresetChip(label: String, selected: Boolean, accent: Color, 
     border = BorderStroke(1.dp, if (selected) accent else accent.copy(alpha = 0.38f)),
   ) {
     Text(label, style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold), color = if (selected) selectedText else accent, modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp))
+  }
+}
+
+@Composable
+private fun KeyValidityCountdownPill(keyDoc: VipKeyRecord) {
+  val createdMs = keyDoc.createdAt?.toDate()?.time ?: 0L
+  if (createdMs <= 0L) return
+  var nowMs by remember(keyDoc.id) { mutableLongStateOf(System.currentTimeMillis()) }
+  val expiresAtMs = createdMs + keyDoc.effectiveHours * 3_600_000L
+  LaunchedEffect(keyDoc.id, expiresAtMs) {
+    while (true) {
+      val remSec = ((expiresAtMs - System.currentTimeMillis()) / 1_000L).coerceAtLeast(0L)
+      if (remSec == 0L) break
+      delay(if (remSec <= 120L) 1_000L else 15_000L)
+      nowMs = System.currentTimeMillis()
+    }
+  }
+  val remainingSec = ((expiresAtMs - nowMs) / 1_000L).coerceAtLeast(0L)
+  val remainingLabel = if (remainingSec == 0L) "EXPIRED" else "${formatVipCountdown(remainingSec)} left"
+  val timerColor = if (remainingSec == 0L) SignalCrimson else ElectricCyan
+  Surface(color = timerColor.copy(alpha = 0.14f), shape = RoundedCornerShape(999.dp)) {
+    Text(
+      text = remainingLabel,
+      fontFamily = JetBrainsMonoFamily,
+      style = MaterialTheme.typography.labelSmall.copy(fontSize = 8.5.sp, fontWeight = FontWeight.Bold),
+      color = timerColor,
+      modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp),
+    )
   }
 }
 

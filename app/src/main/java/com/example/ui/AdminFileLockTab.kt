@@ -146,11 +146,11 @@ internal fun AdminFileLockTab(
     verticalArrangement = Arrangement.spacedBy(12.dp),
   ) {
     AdminSectionCard(
-      title = "A9X V11 File Protection",
-      subtitle = "1. Upload file  •  2. Set validity days  •  3. Tap Protect (App-Only A9X V11).",
+      title = "A9X V12 File Protection",
+      subtitle = "1. Upload file  •  2. Set validity days  •  3. Tap Protect (App-Only A9X V12).",
       icon = Icons.Default.Lock,
       accent = AdminAmber,
-      badgeText = "A9X V11",
+      badgeText = "A9X V12",
       modifier = Modifier.testTag("admin_file_lock_card"),
     ) {
       Surface(
@@ -421,7 +421,7 @@ internal fun AdminFileLockTab(
 
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
           Text(
-            text = "A9X V11 Output Mode",
+            text = "A9X V12 Output Mode",
             style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
             color = AdminCobalt,
           )
@@ -431,7 +431,7 @@ internal fun AdminFileLockTab(
             description = if (pyOptionEnabled) {
               stringResource(R.string.admin_file_lock_opt1_desc)
             } else {
-              "Requires a .py Python source file. Use .A9X V11 Vault for non-Python binaries."
+              "Requires a .py Python source file. Use .A9X V12 Vault for non-Python binaries."
             },
             badge = "A9X V11 .PY",
             icon = AppIcons.Shield,
@@ -448,7 +448,7 @@ internal fun AdminFileLockTab(
           LockTierOptionCard(
             title = stringResource(R.string.admin_file_lock_opt2_title),
             description = stringResource(R.string.admin_file_lock_opt2_desc),
-            badge = "A9X V11 BIN",
+            badge = "A9X V12 BIN",
             icon = Icons.Default.Lock,
             accent = AdminAmber,
             selected = effectiveMode == PyLockPasswordMode.APP_EXCLUSIVE,
@@ -548,7 +548,7 @@ internal fun AdminFileLockTab(
         val actionLabel = when (effectiveMode) {
           PyLockPasswordMode.STEALTH_PY_A9X -> "Protect A9X V11 (.py · $validityBadge)"
           PyLockPasswordMode.APP_OPAQUE_A9XBD -> "Protect Zero-Clue (.a9xbd)"
-          else -> "Protect A9X V11 Vault (.A9X · $validityBadge)"
+          else -> "Protect A9X V12 Vault (.A9X · $validityBadge)"
         }
         Button(
           onClick = { onLockSelectedFile(effectiveMode, "", false, parsedValidityDays) },

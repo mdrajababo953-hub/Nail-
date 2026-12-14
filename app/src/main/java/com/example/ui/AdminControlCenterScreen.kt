@@ -2,14 +2,7 @@ package com.example.ui
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.core.LinearEasing
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.horizontalScroll
@@ -46,6 +39,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -153,10 +147,10 @@ internal fun AdminControlCenterScreen(
 
   val context = LocalContext.current
   var selectedTab by remember { mutableIntStateOf(0) }
-  val lockedCount = adminLockouts.count { it.locked }
-  val unreadAlertsCount = adminTamperAlerts.count { !it.read }
+  val lockedCount = remember(adminLockouts) { adminLockouts.count { it.locked } }
+  val unreadAlertsCount = remember(adminTamperAlerts) { adminTamperAlerts.count { !it.read } }
   val totalAlertBadge = lockedCount + unreadAlertsCount
-  val openKeysCount = adminKeys.count { it.active && !it.isSlotsExhausted }
+  val openKeysCount = remember(adminKeys) { adminKeys.count { it.active && !it.isSlotsExhausted } }
   val messagingTitle = stringResource(R.string.admin_tab_messaging)
   val studioTitle = stringResource(R.string.admin_tab_customization)
   val usersTitle = stringResource(R.string.admin_tab_users)
@@ -179,17 +173,6 @@ internal fun AdminControlCenterScreen(
     )
   }
 
-  val backdropTransition = rememberInfiniteTransition(label = "adminDeckBackdrop")
-  val auraPulse by backdropTransition.animateFloat(
-    initialValue = 0.12f,
-    targetValue = 0.24f,
-    animationSpec = infiniteRepeatable(
-      animation = tween(durationMillis = 3800, easing = LinearEasing),
-      repeatMode = RepeatMode.Reverse,
-    ),
-    label = "adminDeckAuraPulse",
-  )
-
   Scaffold(
     modifier = Modifier
       .fillMaxSize()
@@ -201,74 +184,55 @@ internal fun AdminControlCenterScreen(
       Box(
         modifier = Modifier
           .fillMaxSize()
-          .background(
-            Brush.verticalGradient(
+          .drawWithCache {
+            val baseBrush = Brush.verticalGradient(
+              colors = listOf(AdminCanvasDeep, AdminCanvasMid, AdminCanvasDeep),
+            )
+            val topGlowBrush = Brush.radialGradient(
               colors = listOf(
-                AdminCanvasDeep,
-                AdminCanvasMid,
-                AdminCanvasDeep,
-              ),
-            ),
-          )
-          .background(
-            Brush.radialGradient(
-              colors = listOf(
-                AdminIndigo.copy(alpha = auraPulse),
-                AdminTeal.copy(alpha = auraPulse * 0.45f),
+                AdminIndigo.copy(alpha = 0.18f),
+                AdminTeal.copy(alpha = 0.08f),
                 Color.Transparent,
               ),
               center = Offset(160f, 180f),
               radius = 960f,
-            ),
-          )
-          .background(
-            Brush.radialGradient(
+            )
+            val bottomGlowBrush = Brush.radialGradient(
               colors = listOf(
-                AdminAmber.copy(alpha = auraPulse * 0.45f),
-                AdminIndigo.copy(alpha = auraPulse * 0.5f),
+                AdminAmber.copy(alpha = 0.08f),
+                AdminIndigo.copy(alpha = 0.09f),
                 Color.Transparent,
               ),
-              center = Offset(920f, 1650f),
+              center = Offset(size.width * 0.85f, size.height * 0.85f),
               radius = 1040f,
-            ),
-          ),
+            )
+            val gridStep = 48.dp.toPx()
+            val vGridColor = AdminIndigo.copy(alpha = 0.06f)
+            val hGridColor = AdminTeal.copy(alpha = 0.045f)
+            val ringColor1 = AdminCobalt.copy(alpha = 0.09f)
+            val ringColor2 = AdminTeal.copy(alpha = 0.06f)
+            val stroke1 = Stroke(width = 1.1.dp.toPx())
+            val stroke2 = Stroke(width = 0.9.dp.toPx())
+            onDrawBehind {
+              drawRect(baseBrush)
+              drawRect(topGlowBrush)
+              drawRect(bottomGlowBrush)
+              var x = gridStep * 0.5f
+              while (x < size.width) {
+                drawLine(vGridColor, Offset(x, 0f), Offset(x, size.height), strokeWidth = 1f)
+                x += gridStep
+              }
+              var y = gridStep * 0.5f
+              while (y < size.height) {
+                drawLine(hGridColor, Offset(0f, y), Offset(size.width, y), strokeWidth = 1f)
+                y += gridStep
+              }
+              val ringCenter = Offset(size.width * 0.5f, size.height * 0.22f)
+              drawCircle(ringColor1, radius = size.minDimension * 0.4f, center = ringCenter, style = stroke1)
+              drawCircle(ringColor2, radius = size.minDimension * 0.55f, center = ringCenter, style = stroke2)
+            }
+          },
       )
-
-      Canvas(modifier = Modifier.fillMaxSize()) {
-        val step = 48.dp.toPx()
-        var x = step * 0.5f
-        while (x < size.width) {
-          drawLine(
-            color = AdminIndigo.copy(alpha = 0.06f),
-            start = Offset(x, 0f),
-            end = Offset(x, size.height),
-            strokeWidth = 1f,
-          )
-          x += step
-        }
-        var y = step * 0.5f
-        while (y < size.height) {
-          drawLine(
-            color = AdminTeal.copy(alpha = 0.045f),
-            start = Offset(0f, y),
-            end = Offset(size.width, y),
-            strokeWidth = 1f,
-          )
-          y += step
-        }
-        drawCircle(
-          color = AdminCobalt.copy(alpha = 0.09f),
-          radius = size.minDimension * 0.4f,
-          center = Offset(size.width * 0.5f, size.height * 0.22f),
-          style = Stroke(width = 1.1.dp.toPx()),
-        )
-        drawCircle(
-          color = AdminTeal.copy(alpha = 0.06f),
-          radius = size.minDimension * 0.55f,
-          center = Offset(size.width * 0.5f, size.height * 0.22f),
-          style = Stroke(width = 0.9.dp.toPx()),
-        )
-      }
 
       Box(
         modifier = Modifier

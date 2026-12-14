@@ -1054,24 +1054,14 @@ class PyRunnerViewModel(
     adminOnlineLoginErrorFlow.value = null
   }
 
-  fun getEffectiveVercelEndpoint(): String =
-    repo.resolveEffectiveVercelEndpoint(globalConfigFlow.value)
-
   fun loginAdminWithOnlineCredentials(
     rawEmail: String,
     rawPassword: String,
-    rawVercelUrl: String = "",
   ) {
     if (!IntegrityGuard.verifyOrExit(app)) return
     if (adminLockoutStatusFlow.value.locked) {
       adminOnlineLoginErrorFlow.value =
         "This device is permanently blocked from Admin Panel login after 5 failed attempts."
-      return
-    }
-    val cleanUrl = rawVercelUrl.trim()
-    if (cleanUrl.isNotEmpty() && !repo.saveCustomVercelEndpointBeforeLogin(cleanUrl)) {
-      adminOnlineLoginErrorFlow.value =
-        "Invalid Vercel Gateway URL (use your https://...vercel.app/api/v5 URL)."
       return
     }
     val cleanEmail = rawEmail.trim()
@@ -1962,7 +1952,7 @@ class PyRunnerViewModel(
           val masterKey = com.example.python.RuntimeVault.resolveAppExclusiveMasterKey(app)
             ?: error("Native shield key unavailable — build/tamper integrity failed.")
           try {
-            val lockedBytes = PyLockCipher.encryptA9xBytes(
+            val lockedBytes = PyLockCipher.encryptA9xV12Bytes(
               rawBytes = rawInput,
               originalFileName = baseName,
               masterKey32 = masterKey,
@@ -1970,7 +1960,7 @@ class PyRunnerViewModel(
             )
             val roundTrip = PyLockCipher.tryUnlockA9xBytes(lockedBytes, masterKey)
             check(roundTrip != null && roundTrip.rawBytes.contentEquals(rawInput)) {
-              "Self-verification failed after .A9X cloaking."
+              "Self-verification failed after .A9X V12 cloaking."
             }
             lockedBytes
           } finally {
@@ -1988,15 +1978,15 @@ class PyRunnerViewModel(
             outputMimeType = "application/octet-stream",
             outputFileName = outName,
             error = null,
-            success = "Cloaked '$outName' (${lockedBytes.size} B · .A9X App-Only · $validityLabel)!",
+            success = "Cloaked '$outName' (${lockedBytes.size} B · .A9X V12 App-Only · $validityLabel)!",
           )
         }
-        adminNoticeFlow.value = "Cloaked $outName (.A9X · $validityLabel) & verified!"
+        adminNoticeFlow.value = "Cloaked $outName (.A9X V12 · $validityLabel) & verified!"
       }.onFailure { err ->
         pyLockToolFlow.update {
           it.copy(
             isProcessing = false,
-            error = err.localizedMessage ?: "Failed to cloak file into .A9X.",
+            error = err.localizedMessage ?: "Failed to cloak file into .A9X V12.",
             success = null,
           )
         }

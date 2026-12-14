@@ -1,20 +1,18 @@
 package com.example.ui
 
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -39,6 +37,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -46,6 +45,8 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
@@ -103,19 +104,28 @@ internal fun AdminLiveDevicesTab(
   val lockedCount = remember(adminLockouts) { adminLockouts.count { it.locked } }
   val unreadTamperCount = remember(tamperAlerts) { tamperAlerts.count { !it.read } }
 
+  var visibleUsersLimit by remember { mutableIntStateOf(120) }
+  LaunchedEffect(deviceSearch, userFilter) {
+    visibleUsersLimit = 120
+  }
+
   val filteredUsers = remember(adminUsers, deviceSearch, userFilter) {
     val q = deviceSearch.trim()
-    adminUsers.filter { user ->
-      val passesFilter = when (userFilter) {
-        1 -> user.vipActive
-        2 -> !user.vipActive
-        else -> true
+    if (q.isEmpty() && userFilter == 0) {
+      adminUsers
+    } else {
+      adminUsers.filter { user ->
+        val passesFilter = when (userFilter) {
+          1 -> user.vipActive
+          2 -> !user.vipActive
+          else -> true
+        }
+        val passesSearch = q.isEmpty() ||
+          user.deviceName.contains(q, ignoreCase = true) ||
+          user.deviceId.contains(q, ignoreCase = true) ||
+          user.appVersion.contains(q, ignoreCase = true)
+        passesFilter && passesSearch
       }
-      val passesSearch = q.isEmpty() ||
-        user.deviceName.contains(q, ignoreCase = true) ||
-        user.deviceId.contains(q, ignoreCase = true) ||
-        user.appVersion.contains(q, ignoreCase = true)
-      passesFilter && passesSearch
     }
   }
 
@@ -290,7 +300,11 @@ internal fun AdminLiveDevicesTab(
             modifier = Modifier.padding(vertical = 12.dp),
           )
         } else {
-          val userRows = remember(filteredUsers) { filteredUsers.chunked(2) }
+          val pagedUsers = remember(filteredUsers, visibleUsersLimit) {
+            if (filteredUsers.size > visibleUsersLimit) filteredUsers.take(visibleUsersLimit) else filteredUsers
+          }
+          val userRows = remember(pagedUsers) { pagedUsers.chunked(2) }
+          val hasMoreUsers = filteredUsers.size > pagedUsers.size
           LazyColumn(
             modifier = Modifier
               .fillMaxWidth()
@@ -301,11 +315,21 @@ internal fun AdminLiveDevicesTab(
             items(
               items = userRows,
               key = { pair -> pair.joinToString("|") { it.deviceId.ifBlank { it.id } } },
+              contentType = { "user_pair_row" },
             ) { pair ->
+              val dividerColor = ElectricCyan.copy(alpha = 0.38f)
               Row(
                 modifier = Modifier
                   .fillMaxWidth()
-                  .height(IntrinsicSize.Min),
+                  .drawBehind {
+                    val midX = size.width * 0.5f
+                    drawLine(
+                      color = dividerColor,
+                      start = Offset(midX, 0f),
+                      end = Offset(midX, size.height),
+                      strokeWidth = 1.dp.toPx(),
+                    )
+                  },
                 verticalAlignment = Alignment.Top,
               ) {
                 Box(
@@ -332,12 +356,7 @@ internal fun AdminLiveDevicesTab(
                   )
                 }
 
-                Box(
-                  modifier = Modifier
-                    .fillMaxHeight()
-                    .width(1.dp)
-                    .background(ElectricCyan.copy(alpha = 0.42f)),
-                )
+                Spacer(modifier = Modifier.width(1.dp))
 
                 Box(
                   modifier = Modifier
@@ -363,6 +382,26 @@ internal fun AdminLiveDevicesTab(
                       },
                     )
                   }
+                }
+              }
+            }
+            if (hasMoreUsers) {
+              item(key = "load_more_users_footer", contentType = "load_more_footer") {
+                val remaining = filteredUsers.size - pagedUsers.size
+                OutlinedButton(
+                  onClick = { visibleUsersLimit += 120 },
+                  shape = RoundedCornerShape(999.dp),
+                  border = BorderStroke(1.dp, ElectricCyan.copy(alpha = 0.65f)),
+                  colors = ButtonDefaults.outlinedButtonColors(contentColor = ElectricCyan),
+                  modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = 10.dp)
+                    .height(44.dp),
+                ) {
+                  Text(
+                    text = "Load +120 More Users ($remaining remaining)",
+                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                  )
                 }
               }
             }
@@ -675,7 +714,9 @@ private fun AdminUserSplitCard(
     color = AdminSurfaceCard.copy(alpha = 0.94f),
     shape = RoundedCornerShape(10.dp),
     border = BorderStroke(1.dp, borderTint),
-    modifier = Modifier.fillMaxWidth(),
+    modifier = Modifier
+      .fillMaxWidth()
+      .heightIn(min = 104.dp),
   ) {
     Column(
       modifier = Modifier
@@ -799,6 +840,10 @@ private fun formatUsersCacheStatus(lastSyncedMs: Long): String {
   return if (hrs > 0) "Next auto-sync in ${hrs}h ${remMins}m" else "Next auto-sync in ${remMins}m"
 }
 
+private val shortDateFormatThreadLocal = object : ThreadLocal<SimpleDateFormat>() {
+  override fun initialValue(): SimpleDateFormat = SimpleDateFormat("MMM d", Locale.US)
+}
+
 private fun formatShortTimestamp(epochMs: Long): String {
   if (epochMs <= 0L) return "Unknown"
   val diff = (System.currentTimeMillis() - epochMs).coerceAtLeast(0L)
@@ -807,6 +852,6 @@ private fun formatShortTimestamp(epochMs: Long): String {
     mins < 2 -> "Just now"
     mins < 60 -> "${mins}m ago"
     mins < 24 * 60 -> "${mins / 60}h ago"
-    else -> SimpleDateFormat("MMM d", Locale.US).format(Date(epochMs))
+    else -> shortDateFormatThreadLocal.get()!!.format(Date(epochMs))
   }
 }

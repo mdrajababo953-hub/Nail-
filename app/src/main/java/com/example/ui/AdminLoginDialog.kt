@@ -28,11 +28,9 @@ import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
@@ -82,18 +80,15 @@ internal fun AdminLoginDialog(
   isAuthInProgress: Boolean,
   loginError: String?,
   lockoutStatus: AdminLockoutStatus,
-  initialVercelUrl: String = "",
   maxAttempts: Int = 5,
   rgbSweepBrush: Brush,
   rgbAngle: Float,
   onClearError: () -> Unit,
-  onSubmitOnlineLogin: (email: String, password: String, vercelUrl: String) -> Unit,
-  onBrowserLoginClick: () -> Unit,
+  onSubmitOnlineLogin: (email: String, password: String) -> Unit,
   onDismiss: () -> Unit,
 ) {
   var email by remember { mutableStateOf("") }
   var password by remember { mutableStateOf("") }
-  var vercelUrl by remember(initialVercelUrl) { mutableStateOf(initialVercelUrl) }
   var passwordVisible by remember { mutableStateOf(false) }
   val isPermanentlyLocked = lockoutStatus.locked
 
@@ -379,8 +374,9 @@ internal fun AdminLoginDialog(
             ),
             keyboardOptions = KeyboardOptions(
               keyboardType = KeyboardType.Password,
-              imeAction = ImeAction.Next,
+              imeAction = ImeAction.Done,
             ),
+            keyboardActions = KeyboardActions(onDone = { onSubmitOnlineLogin(email, password) }),
             colors = OutlinedTextFieldDefaults.colors(
               focusedBorderColor = RoyalGold,
               unfocusedBorderColor = MaterialTheme.colorScheme.outline,
@@ -391,47 +387,6 @@ internal fun AdminLoginDialog(
             modifier = Modifier
               .fillMaxWidth()
               .testTag("admin_login_password_input"),
-          )
-
-          Spacer(modifier = Modifier.height(10.dp))
-
-          OutlinedTextField(
-            value = vercelUrl,
-            onValueChange = {
-              vercelUrl = it
-              if (loginError != null) onClearError()
-            },
-            singleLine = true,
-            enabled = !isAuthInProgress,
-            label = { Text(stringResource(R.string.admin_login_gateway_label)) },
-            placeholder = { Text(stringResource(R.string.admin_login_gateway_hint)) },
-            leadingIcon = {
-              Icon(
-                imageVector = AppIcons.Public,
-                contentDescription = null,
-                tint = ElectricCyan,
-                modifier = Modifier.size(18.dp),
-              )
-            },
-            textStyle = TextStyle(
-              fontFamily = JetBrainsMonoFamily,
-              fontSize = 12.sp,
-              color = MaterialTheme.colorScheme.onSurface,
-            ),
-            keyboardOptions = KeyboardOptions(
-              keyboardType = KeyboardType.Uri,
-              imeAction = ImeAction.Done,
-            ),
-            keyboardActions = KeyboardActions(onDone = { onSubmitOnlineLogin(email, password, vercelUrl) }),
-            colors = OutlinedTextFieldDefaults.colors(
-              focusedBorderColor = ElectricCyan,
-              unfocusedBorderColor = MaterialTheme.colorScheme.outline,
-              focusedLabelColor = ElectricCyan,
-            ),
-            shape = RoundedCornerShape(14.dp),
-            modifier = Modifier
-              .fillMaxWidth()
-              .testTag("admin_login_vercel_url_input"),
           )
 
           AnimatedVisibility(visible = loginError != null) {
@@ -467,7 +422,7 @@ internal fun AdminLoginDialog(
           Spacer(modifier = Modifier.height(14.dp))
 
           Button(
-            onClick = { onSubmitOnlineLogin(email, password, vercelUrl) },
+            onClick = { onSubmitOnlineLogin(email, password) },
             enabled = !isAuthInProgress,
             shape = RoundedCornerShape(999.dp),
             colors = ButtonDefaults.buttonColors(
@@ -505,49 +460,6 @@ internal fun AdminLoginDialog(
                 style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
               )
             }
-          }
-
-          Spacer(modifier = Modifier.height(14.dp))
-
-          Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-          ) {
-            HorizontalDivider(modifier = Modifier.weight(1f), color = MaterialTheme.colorScheme.outline.copy(alpha = 0.5f))
-            Text(
-              text = stringResource(R.string.admin_login_or_divider),
-              style = MaterialTheme.typography.labelSmall,
-              color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-            HorizontalDivider(modifier = Modifier.weight(1f), color = MaterialTheme.colorScheme.outline.copy(alpha = 0.5f))
-          }
-
-          Spacer(modifier = Modifier.height(10.dp))
-
-          OutlinedButton(
-            onClick = onBrowserLoginClick,
-            enabled = !isAuthInProgress,
-            shape = RoundedCornerShape(999.dp),
-            border = BorderStroke(1.dp, RoyalGold.copy(alpha = 0.55f)),
-            colors = ButtonDefaults.outlinedButtonColors(contentColor = RoyalGold),
-            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
-            modifier = Modifier
-              .fillMaxWidth()
-              .height(48.dp)
-              .testTag("admin_browser_login_button"),
-          ) {
-            Icon(
-              imageVector = AppIcons.Public,
-              contentDescription = null,
-              modifier = Modifier.size(16.dp),
-            )
-            Spacer(modifier = Modifier.width(6.dp))
-            Text(
-              text = stringResource(R.string.auth_browser_login_button),
-              style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
-              maxLines = 1,
-            )
           }
         }
 

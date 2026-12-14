@@ -107,12 +107,15 @@ internal fun AdminSecurityTab(
   var showPass by remember { mutableStateOf(false) }
 
   val embeddedVercelUrl = remember(context) { RuntimeVault.resolveEmbeddedVercelUrl(context).orEmpty() }
+  val isBuiltinGatewayUrl: (String) -> Boolean = { candidate ->
+    val clean = candidate.trim()
+    clean.isBlank() ||
+      (embeddedVercelUrl.isNotBlank() && clean.equals(embeddedVercelUrl, ignoreCase = true)) ||
+      RuntimeVault.isEmbeddedVercelUrlValid(clean)
+  }
   var vercelUrlInput by remember {
-    mutableStateOf(
-      globalConfig.vercelApiUrl
-        .ifBlank { vercelAdminSecrets.endpointUrl }
-        .ifBlank { embeddedVercelUrl },
-    )
+    val saved = globalConfig.vercelApiUrl.ifBlank { vercelAdminSecrets.endpointUrl }.trim()
+    mutableStateOf(if (isBuiltinGatewayUrl(saved)) "" else saved)
   }
   var vercelReqPassInput by remember {
     mutableStateOf(
@@ -198,8 +201,8 @@ internal fun AdminSecurityTab(
   ) {
     val bestUrl = globalConfig.vercelApiUrl
       .ifBlank { vercelAdminSecrets.endpointUrl }
-      .ifBlank { embeddedVercelUrl }
-    if (bestUrl.isNotBlank() && vercelUrlInput.isBlank()) {
+      .trim()
+    if (bestUrl.isNotBlank() && !isBuiltinGatewayUrl(bestUrl) && vercelUrlInput.isBlank()) {
       vercelUrlInput = bestUrl
     }
     if (vercelAdminSecrets.usingBuiltinPassport) {
@@ -259,7 +262,12 @@ internal fun AdminSecurityTab(
               appendLine("ARIYAN GLORY PRO - SECURITY AUDIT REPORT")
               appendLine("Admin: ${vipState.adminEmail}")
               appendLine("Device: ${vipState.deviceName} (${vipState.deviceShieldId.take(12).uppercase()})")
-              appendLine("Vercel Gateway: ${if (isVercelVerified) "${globalConfig.vercelApiUrl} (TLS Pinned)" else "Not verified"}")
+              val maskedGateway = if (isBuiltinGatewayUrl(globalConfig.vercelApiUrl)) {
+                "Shield Embedded Gateway (Hidden · TLS Pinned)"
+              } else {
+                "${globalConfig.vercelApiUrl} (TLS Pinned)"
+              }
+              appendLine("Vercel Gateway: ${if (isVercelVerified) maskedGateway else "Not verified"}")
               appendLine("APK Signature Lock: ${if (isSignatureLocked) "LOCKED (${pinnedList.joinToString()})" else "OPEN"}")
               appendLine("VIP Keys: $openKeysCount open / $totalKeysCount total")
               appendLine("Blocked Devices: $blockedDevicesCount · Lockouts: $lockedDevicesCount")
@@ -454,7 +462,8 @@ internal fun AdminSecurityTab(
           },
           singleLine = true,
           enabled = !vercelVerifyInProgress,
-          label = { Text("Hosted Vercel Link (https://your-gateway.vercel.app/api/v5)", fontSize = 11.sp) },
+          label = { Text("Custom Gateway Override (Optional · Hidden Built-In Active)", fontSize = 10.5.sp) },
+          placeholder = { Text("Leave blank to keep hidden shield gateway", fontSize = 11.sp) },
           keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, imeAction = ImeAction.Done),
           textStyle = TextStyle(fontFamily = JetBrainsMonoFamily, fontSize = 12.sp),
           shape = RoundedCornerShape(12.dp),
@@ -633,8 +642,13 @@ internal fun AdminSecurityTab(
             modifier = Modifier.fillMaxWidth(),
           ) {
             Column(modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+              val displayActiveUrl = if (isBuiltinGatewayUrl(globalConfig.vercelApiUrl)) {
+                "Shield Embedded Gateway (Hidden · TLS Pinned)"
+              } else {
+                globalConfig.vercelApiUrl
+              }
               Text(
-                text = "Active URL: ${globalConfig.vercelApiUrl}",
+                text = "Active URL: $displayActiveUrl",
                 fontFamily = JetBrainsMonoFamily,
                 fontSize = 10.sp,
                 color = NeonEmerald,

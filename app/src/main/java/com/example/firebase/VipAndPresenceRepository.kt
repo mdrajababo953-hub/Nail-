@@ -22,6 +22,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -1217,49 +1218,53 @@ class VipAndPresenceRepository(context: Context) {
     return telemetry
   }
 
-  suspend fun fetchAdminUsersDirectoryOnce(force: Boolean = false): Pair<List<AppUserRecord>, Long> {
-    val cached = vaultStore.loadCachedUserDirectory()
-    val cachedAt = vaultStore.getUserDirectoryCachedAtMs()
-    if (!force && cached.isNotEmpty() && vaultStore.isUserDirectoryCacheFresh()) {
-      return cached to cachedAt
+  suspend fun fetchAdminUsersDirectoryOnce(force: Boolean = false): Pair<List<AppUserRecord>, Long> =
+    withContext(Dispatchers.IO) {
+      val cached = vaultStore.loadCachedUserDirectory()
+      val cachedAt = vaultStore.getUserDirectoryCachedAtMs()
+      if (!force && cached.isNotEmpty() && vaultStore.isUserDirectoryCacheFresh()) {
+        return@withContext cached to cachedAt
+      }
+      val telemetry = fetchTelemetryOrFail(force = true, includeVaultPlain = false)
+      val merged = mergeAppUsersCumulative(cached, telemetry.users)
+      val savedAt = vaultStore.saveUserDirectory(merged)
+      merged to savedAt
     }
-    val telemetry = fetchTelemetryOrFail(force = true, includeVaultPlain = false)
-    val merged = mergeAppUsersCumulative(cached, telemetry.users)
-    val savedAt = vaultStore.saveUserDirectory(merged)
-    return merged to savedAt
-  }
 
-  suspend fun fetchAdminDashboardData(forceUsers: Boolean = false): Result<AdminDashboardSnapshot> = try {
-    val telemetry = fetchTelemetryOrFail(
-      force = forceUsers || !vaultStore.isUserDirectoryCacheFresh(),
-      includeVaultPlain = true,
-    )
-    val dismissedSet = loadLocalAlertIdSet(KEY_LOCAL_DISMISSED_ALERTS)
-    val readSet = loadLocalAlertIdSet(KEY_LOCAL_READ_ALERTS)
-    val filteredAlerts = telemetry.tamperAlerts
-      .filter { it.alertId !in dismissedSet && it.id !in dismissedSet }
-      .map { a -> if (a.alertId in readSet || a.id in readSet) a.copy(read = true) else a }
+  suspend fun fetchAdminDashboardData(forceUsers: Boolean = false): Result<AdminDashboardSnapshot> =
+    withContext(Dispatchers.IO) {
+      try {
+        val telemetry = fetchTelemetryOrFail(
+          force = forceUsers || !vaultStore.isUserDirectoryCacheFresh(),
+          includeVaultPlain = true,
+        )
+        val dismissedSet = loadLocalAlertIdSet(KEY_LOCAL_DISMISSED_ALERTS)
+        val readSet = loadLocalAlertIdSet(KEY_LOCAL_READ_ALERTS)
+        val filteredAlerts = telemetry.tamperAlerts
+          .filter { it.alertId !in dismissedSet && it.id !in dismissedSet }
+          .map { a -> if (a.alertId in readSet || a.id in readSet) a.copy(read = true) else a }
 
-    val existingUsers = vaultStore.loadCachedUserDirectory()
-    val mergedUsers = mergeAppUsersCumulative(existingUsers, telemetry.users)
-    val usersCachedAt = if (mergedUsers.isNotEmpty()) {
-      vaultStore.saveUserDirectory(mergedUsers)
-    } else {
-      vaultStore.getUserDirectoryCachedAtMs()
+        val existingUsers = vaultStore.loadCachedUserDirectory()
+        val mergedUsers = mergeAppUsersCumulative(existingUsers, telemetry.users)
+        val usersCachedAt = if (mergedUsers.isNotEmpty()) {
+          vaultStore.saveUserDirectory(mergedUsers)
+        } else {
+          vaultStore.getUserDirectoryCachedAtMs()
+        }
+        Result.success(
+          AdminDashboardSnapshot(
+            keys = telemetry.vipKeys,
+            blockedDevices = telemetry.blockedDevices,
+            lockouts = telemetry.lockouts,
+            tamperAlerts = filteredAlerts,
+            users = mergedUsers,
+            usersCachedAtMs = usersCachedAt,
+          ),
+        )
+      } catch (e: Exception) {
+        Result.failure(e)
+      }
     }
-    Result.success(
-      AdminDashboardSnapshot(
-        keys = telemetry.vipKeys,
-        blockedDevices = telemetry.blockedDevices,
-        lockouts = telemetry.lockouts,
-        tamperAlerts = filteredAlerts,
-        users = mergedUsers,
-        usersCachedAtMs = usersCachedAt,
-      ),
-    )
-  } catch (e: Exception) {
-    Result.failure(e)
-  }
 
   suspend fun fetchAdminTamperAlertsOnce(@Suppress("UNUSED_PARAMETER") isGoogleAdmin: Boolean = false): List<TamperAlertRecord> {
     return try {
@@ -2114,39 +2119,58 @@ class VipAndPresenceRepository(context: Context) {
       existing: List<AppUserRecord>,
       incoming: List<AppUserRecord>,
     ): List<AppUserRecord> {
-      val map = LinkedHashMap<String, AppUserRecord>()
+      data class MergedSlot(
+        var record: AppUserRecord,
+        var firstMs: Long,
+        var lastMs: Long,
+      )
+      val map = LinkedHashMap<String, MergedSlot>(existing.size + incoming.size + 16)
       fun upsert(u: AppUserRecord) {
         val id = u.deviceId.ifBlank { u.id }.trim().lowercase()
         if (id.isEmpty()) return
-        val prev = map[id]
-        if (prev == null) {
-          map[id] = u.copy(id = id, deviceId = id)
+        val curFirstMs = u.firstSeenAt?.toDate()?.time ?: 0L
+        val curLastMs = u.lastSeenAt?.toDate()?.time ?: 0L
+        val prevSlot = map[id]
+        if (prevSlot == null) {
+          map[id] = MergedSlot(
+            record = u.copy(id = id, deviceId = id),
+            firstMs = curFirstMs,
+            lastMs = curLastMs,
+          )
           return
         }
-        val prevLastMs = prev.lastSeenAt?.toDate()?.time ?: 0L
-        val curLastMs = u.lastSeenAt?.toDate()?.time ?: 0L
-        val prevFirstMs = prev.firstSeenAt?.toDate()?.time ?: 0L
-        val curFirstMs = u.firstSeenAt?.toDate()?.time ?: 0L
+        val prev = prevSlot.record
+        val prevFirstMs = prevSlot.firstMs
+        val prevLastMs = prevSlot.lastMs
         val earliestFirst = when {
           prevFirstMs > 0L && curFirstMs > 0L -> if (curFirstMs < prevFirstMs) u.firstSeenAt else prev.firstSeenAt
           prevFirstMs > 0L -> prev.firstSeenAt
           else -> u.firstSeenAt
         }
+        val bestFirstMs = when {
+          prevFirstMs > 0L && curFirstMs > 0L -> minOf(prevFirstMs, curFirstMs)
+          prevFirstMs > 0L -> prevFirstMs
+          else -> curFirstMs
+        }
         val incomingIsNewer = curLastMs >= prevLastMs
         val latest = if (incomingIsNewer) u else prev
         val older = if (incomingIsNewer) prev else u
-        map[id] = latest.copy(
+        prevSlot.record = latest.copy(
           id = id,
           deviceId = id,
           deviceName = latest.deviceName.ifBlank { older.deviceName }.ifBlank { "Android Device" },
           appVersion = latest.appVersion.ifBlank { older.appVersion }.ifBlank { "5.0" },
           firstSeenAt = earliestFirst,
-          lastSeenAt = if (curLastMs >= prevLastMs) u.lastSeenAt ?: prev.lastSeenAt else prev.lastSeenAt,
+          lastSeenAt = if (incomingIsNewer) u.lastSeenAt ?: prev.lastSeenAt else prev.lastSeenAt,
         )
+        prevSlot.firstMs = bestFirstMs
+        prevSlot.lastMs = maxOf(prevLastMs, curLastMs)
       }
       existing.forEach(::upsert)
       incoming.forEach(::upsert)
-      return map.values.sortedByDescending { (it.lastSeenAt ?: it.firstSeenAt)?.toDate()?.time ?: 0L }
+      return map.values
+        .sortedByDescending { if (it.lastMs > 0L) it.lastMs else it.firstMs }
+        .map { it.record }
     }
 
     fun normalizePinnedCertHashesCsv(raw: String): String {

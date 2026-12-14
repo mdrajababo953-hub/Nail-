@@ -13,7 +13,9 @@ import javax.crypto.spec.SecretKeySpec
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.CertificatePinner
+import okhttp3.ConnectionPool
 import okhttp3.ConnectionSpec
+import okhttp3.Dispatcher
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -184,6 +186,20 @@ object VercelApiClient {
   private const val GCM_TAG_BITS = 128
   private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
   private val secureRandom = SecureRandom()
+  private val sharedBaseClient: OkHttpClient by lazy {
+    OkHttpClient.Builder()
+      .connectionPool(ConnectionPool(8, 2, TimeUnit.MINUTES))
+      .dispatcher(
+        Dispatcher().apply {
+          maxRequests = 32
+          maxRequestsPerHost = 12
+        },
+      )
+      .connectionSpecs(listOf(ConnectionSpec.MODERN_TLS))
+      .followRedirects(false)
+      .followSslRedirects(false)
+      .build()
+  }
 
   fun normalizeVercelEndpoint(rawUrl: String): String {
     val trimmed = rawUrl.trim()
@@ -277,14 +293,11 @@ object VercelApiClient {
     callSec: Long,
   ): OkHttpClient {
     val pins = parsePinsList(certPinsCsv)
-    val builder = OkHttpClient.Builder()
-      .connectionSpecs(listOf(ConnectionSpec.MODERN_TLS))
+    val builder = sharedBaseClient.newBuilder()
       .connectTimeout(connectSec, TimeUnit.SECONDS)
       .readTimeout(readSec, TimeUnit.SECONDS)
       .writeTimeout(writeSec, TimeUnit.SECONDS)
       .callTimeout(callSec, TimeUnit.SECONDS)
-      .followRedirects(false)
-      .followSslRedirects(false)
 
     if (host.isNotBlank() && pins.isNotEmpty()) {
       val pinner = CertificatePinner.Builder().apply {
@@ -1152,19 +1165,21 @@ object VercelApiClient {
     }
     val host = extractHost(endpoint)
     val knownArr = JSONArray()
-    knownUsers.take(1000).forEach { user ->
-      val devId = user.deviceId.ifBlank { user.id }.trim().lowercase()
-      if (devId.isNotEmpty()) {
-        knownArr.put(
-          JSONObject().apply {
-            put("deviceId", devId)
-            put("deviceName", user.deviceName.ifBlank { "Android Device" })
-            put("appVersion", user.appVersion.ifBlank { "5.0" })
-            put("vipActive", user.vipActive)
-            put("firstSeen", user.firstSeenAt?.toDate()?.time ?: 0L)
-            put("lastSeen", user.lastSeenAt?.toDate()?.time ?: 0L)
-          },
-        )
+    if (force && knownUsers.isNotEmpty()) {
+      knownUsers.take(350).forEach { user ->
+        val devId = user.deviceId.ifBlank { user.id }.trim().lowercase()
+        if (devId.isNotEmpty()) {
+          knownArr.put(
+            JSONObject().apply {
+              put("deviceId", devId)
+              put("deviceName", user.deviceName.ifBlank { "Android Device" })
+              put("appVersion", user.appVersion.ifBlank { "5.0" })
+              put("vipActive", user.vipActive)
+              put("firstSeen", user.firstSeenAt?.toDate()?.time ?: 0L)
+              put("lastSeen", user.lastSeenAt?.toDate()?.time ?: 0L)
+            },
+          )
+        }
       }
     }
     val bodyJson = JSONObject().apply {

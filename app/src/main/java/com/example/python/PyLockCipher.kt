@@ -670,6 +670,7 @@ object PyLockCipher {
   private const val A9X_MIN_LEN = A9X_TAG_SIZE + SALT_SIZE + GCM_IV_LEN + 16 + 1
   private const val A9X_LEGACY_META_SENTINEL = 0xE719
   private const val A9X_V11_META_SENTINEL = 0xEB11
+  private const val A9X_V12_META_SENTINEL = 0xEC12
   private const val MS_PER_DAY = 86_400_000L
   const val DEFAULT_A9X_VALIDITY_DAYS = 1
 
@@ -895,9 +896,9 @@ object PyLockCipher {
     return (tryUnlockA9xLegacyResult(lockedBytes, masterKey32, nowEpochMs) as? A9xUnlockResult.Success)?.data
   }
 
-  // --- Evolved .A9X V11 zero-magic container (dual keystream + keyed Fisher-Yates S-box + dynamic ARX + native shield) ---
-  private fun buildV11KeyedSboxPair(whKey: ByteArray): Pair<IntArray, IntArray> {
-    val sboxKey = hmacSha256(whKey, "SBOX11|".toByteArray(Charsets.US_ASCII), ByteArray(0))
+  // --- Evolved .A9X V11 & V12 zero-magic containers ---
+  private fun buildKeyedSboxPair(whKey: ByteArray, domain: String): Pair<IntArray, IntArray> {
+    val sboxKey = hmacSha256(whKey, domain.toByteArray(Charsets.US_ASCII), ByteArray(0))
     val seedStream = keystream(sboxKey, 512)
     val sbox = IntArray(256) { it }
     var j = 0
@@ -917,6 +918,9 @@ object PyLockCipher {
     return sbox to inv
   }
 
+  private fun buildV11KeyedSboxPair(whKey: ByteArray): Pair<IntArray, IntArray> =
+    buildKeyedSboxPair(whKey, "SBOX11|")
+
   private fun concatBytes(vararg parts: ByteArray): ByteArray {
     var total = 0
     for (p in parts) total += p.size
@@ -929,14 +933,18 @@ object PyLockCipher {
     return out
   }
 
-  fun isA9xBytes(rawBytes: ByteArray, masterKey32: ByteArray): Boolean {
+  private fun checkA9xHeaderTag(
+    rawBytes: ByteArray,
+    masterKey32: ByteArray,
+    hdrLabel: String,
+  ): Boolean {
     if (rawBytes.size < A9X_MIN_LEN || masterKey32.size != 32) return false
     return try {
       val actualTag = rawBytes.copyOfRange(0, A9X_TAG_SIZE)
       val salt = rawBytes.copyOfRange(A9X_TAG_SIZE, A9X_TAG_SIZE + SALT_SIZE)
       val expectedFull = hmacSha256(
         key = masterKey32,
-        label = "A9X_HDR_V11|".toByteArray(Charsets.US_ASCII),
+        label = hdrLabel.toByteArray(Charsets.US_ASCII),
         data = salt,
       )
       constantTimeEquals(actualTag, expectedFull.copyOfRange(0, A9X_TAG_SIZE))
@@ -944,6 +952,15 @@ object PyLockCipher {
       false
     }
   }
+
+  fun isA9xV11Bytes(rawBytes: ByteArray, masterKey32: ByteArray): Boolean =
+    checkA9xHeaderTag(rawBytes, masterKey32, "A9X_HDR_V11|")
+
+  fun isA9xV12Bytes(rawBytes: ByteArray, masterKey32: ByteArray): Boolean =
+    checkA9xHeaderTag(rawBytes, masterKey32, "A9X_HDR_V12|")
+
+  fun isA9xBytes(rawBytes: ByteArray, masterKey32: ByteArray): Boolean =
+    isA9xV12Bytes(rawBytes, masterKey32) || isA9xV11Bytes(rawBytes, masterKey32)
 
   fun encryptA9xBytes(
     rawBytes: ByteArray,
@@ -1036,12 +1053,220 @@ object PyLockCipher {
     }
   }
 
-  fun tryUnlockA9xResult(
+  /**
+   * Upgraded A9X V12 zero-magic binary container:
+   * - AES-256-GCM authenticated envelope with day validity & original filename
+   * - Dual independent Fisher-Yates S-boxes (SBOX12_A + SBOX12_B)
+   * - 3 independent HMAC-SHA256 whitening/permutation/chain keystreams
+   * - Ciphertext-chaining autokey feedback across the entire payload
+   */
+  fun encryptA9xV12Bytes(
+    rawBytes: ByteArray,
+    originalFileName: String,
+    masterKey32: ByteArray,
+    validityDays: Int = DEFAULT_A9X_VALIDITY_DAYS,
+    nowEpochMs: Long = System.currentTimeMillis(),
+  ): ByteArray {
+    require(rawBytes.isNotEmpty()) { "Selected file cannot be empty." }
+    require(masterKey32.size == 32) { "Native shield key unavailable." }
+
+    val cleanName = originalFileName.trim().take(120).ifBlank { "locked_file.bin" }
+    val nameBytes = cleanName.toByteArray(Charsets.UTF_8)
+    require(nameBytes.size <= 240) { "File name is too long." }
+
+    val safeDays = if (validityDays > 0) validityDays.coerceIn(1, 3650) else 0
+    val createdMs = nowEpochMs.coerceAtLeast(1L)
+    val expiresMs = if (safeDays > 0) createdMs + safeDays.toLong() * MS_PER_DAY else 0L
+    val envelope = ByteBuffer.allocate(24 + nameBytes.size + rawBytes.size)
+    envelope.putShort(A9X_V12_META_SENTINEL.toShort())
+    envelope.putLong(createdMs)
+    envelope.putLong(expiresMs)
+    envelope.putInt(safeDays)
+    envelope.putShort(nameBytes.size.toShort())
+    envelope.put(nameBytes)
+    envelope.put(rawBytes)
+    val compressed = compressZlibLevel9(envelope.array())
+
+    val salt = ByteArray(SALT_SIZE)
+    val iv = ByteArray(GCM_IV_LEN)
+    random.nextBytes(salt)
+    random.nextBytes(iv)
+
+    val maskedTag = hmacSha256(
+      key = masterKey32,
+      label = "A9X_HDR_V12|".toByteArray(Charsets.US_ASCII),
+      data = salt,
+    ).copyOfRange(0, A9X_TAG_SIZE)
+    val aesKey = hmacSha256(
+      key = masterKey32,
+      label = "A9X_AES_V12|".toByteArray(Charsets.US_ASCII),
+      data = concatBytes(salt, maskedTag),
+    )
+    val whKey = hmacSha256(
+      key = masterKey32,
+      label = "A9X_WH_V12|".toByteArray(Charsets.US_ASCII),
+      data = concatBytes(iv, maskedTag, salt),
+    )
+    val permKey = hmacSha256(whKey, "PERM12|".toByteArray(Charsets.US_ASCII), iv)
+    val chainKey = hmacSha256(whKey, "CHAIN12|".toByteArray(Charsets.US_ASCII), concatBytes(salt, iv))
+    val aad = concatBytes(salt, maskedTag, "A9X_V12".toByteArray(Charsets.US_ASCII))
+
+    return try {
+      val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+      cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(aesKey, "AES"), GCMParameterSpec(GCM_TAG_BITS, iv))
+      cipher.updateAAD(aad)
+      val gcmOut = cipher.doFinal(compressed)
+      val wStream1 = keystream(whKey, gcmOut.size)
+      val wStream2 = keystream(permKey, gcmOut.size)
+      val wStream3 = keystream(chainKey, gcmOut.size)
+      val (sboxA, _) = buildKeyedSboxPair(whKey, "SBOX12_A|")
+      val (sboxB, _) = buildKeyedSboxPair(whKey, "SBOX12_B|")
+      val whitened = ByteArray(gcmOut.size)
+      var prevCipher = chainKey[0].toInt() and 0xFF
+      for (i in gcmOut.indices) {
+        val k1 = wStream1[i].toInt() and 0xFF
+        val k2 = wStream2[i].toInt() and 0xFF
+        val k3 = wStream3[i].toInt() and 0xFF
+        val x = ((gcmOut[i].toInt() and 0xFF) xor k1 xor prevCipher) and 0xFF
+        val s1 = sboxA[x]
+        val rotBits = ((i * 5 + k2 + prevCipher) % 7) + 1
+        val rot = ((s1 shl rotBits) or (s1 ushr (8 - rotBits))) and 0xFF
+        val tw = (
+          i * 149 +
+            (iv[i % GCM_IV_LEN].toInt() and 0xFF) * 23 +
+            (salt[i % SALT_SIZE].toInt() and 0xFF) * 11 +
+            (maskedTag[i % A9X_TAG_SIZE].toInt() and 0xFF) * 5 +
+            k3
+          ) and 0xFF
+        val s2 = sboxB[(rot + tw) and 0xFF]
+        val outByte = (s2 xor k2) and 0xFF
+        whitened[i] = outByte.toByte()
+        prevCipher = outByte
+      }
+      wStream1.fill(0)
+      wStream2.fill(0)
+      wStream3.fill(0)
+
+      val totalLen = maskedTag.size + salt.size + iv.size + whitened.size
+      val out = ByteBuffer.allocate(totalLen)
+      out.put(maskedTag)
+      out.put(salt)
+      out.put(iv)
+      out.put(whitened)
+      out.array()
+    } finally {
+      aesKey.fill(0)
+      whKey.fill(0)
+      permKey.fill(0)
+      chainKey.fill(0)
+    }
+  }
+
+  fun tryUnlockA9xV12Result(
     lockedBytes: ByteArray,
     masterKey32: ByteArray,
     nowEpochMs: Long = System.currentTimeMillis(),
   ): A9xUnlockResult {
-    if (!isA9xBytes(lockedBytes, masterKey32)) return A9xUnlockResult.Invalid
+    if (!isA9xV12Bytes(lockedBytes, masterKey32)) return A9xUnlockResult.Invalid
+    val maskedTag = lockedBytes.copyOfRange(0, A9X_TAG_SIZE)
+    val salt = lockedBytes.copyOfRange(A9X_TAG_SIZE, A9X_TAG_SIZE + SALT_SIZE)
+    val ivStart = A9X_TAG_SIZE + SALT_SIZE
+    val iv = lockedBytes.copyOfRange(ivStart, ivStart + GCM_IV_LEN)
+    val whitened = lockedBytes.copyOfRange(ivStart + GCM_IV_LEN, lockedBytes.size)
+
+    val aesKey = hmacSha256(
+      key = masterKey32,
+      label = "A9X_AES_V12|".toByteArray(Charsets.US_ASCII),
+      data = concatBytes(salt, maskedTag),
+    )
+    val whKey = hmacSha256(
+      key = masterKey32,
+      label = "A9X_WH_V12|".toByteArray(Charsets.US_ASCII),
+      data = concatBytes(iv, maskedTag, salt),
+    )
+    val permKey = hmacSha256(whKey, "PERM12|".toByteArray(Charsets.US_ASCII), iv)
+    val chainKey = hmacSha256(whKey, "CHAIN12|".toByteArray(Charsets.US_ASCII), concatBytes(salt, iv))
+    val wStream1 = keystream(whKey, whitened.size)
+    val wStream2 = keystream(permKey, whitened.size)
+    val wStream3 = keystream(chainKey, whitened.size)
+    return try {
+      val (_, invA) = buildKeyedSboxPair(whKey, "SBOX12_A|")
+      val (_, invB) = buildKeyedSboxPair(whKey, "SBOX12_B|")
+      val gcmOut = ByteArray(whitened.size)
+      var prevCipher = chainKey[0].toInt() and 0xFF
+      for (i in whitened.indices) {
+        val k1 = wStream1[i].toInt() and 0xFF
+        val k2 = wStream2[i].toInt() and 0xFF
+        val k3 = wStream3[i].toInt() and 0xFF
+        val b = whitened[i].toInt() and 0xFF
+        val s2 = b xor k2
+        val u = invB[s2]
+        val tw = (
+          i * 149 +
+            (iv[i % GCM_IV_LEN].toInt() and 0xFF) * 23 +
+            (salt[i % SALT_SIZE].toInt() and 0xFF) * 11 +
+            (maskedTag[i % A9X_TAG_SIZE].toInt() and 0xFF) * 5 +
+            k3
+          ) and 0xFF
+        val rot = (u - tw) and 0xFF
+        val rotBits = ((i * 5 + k2 + prevCipher) % 7) + 1
+        val s1 = ((rot ushr rotBits) or (rot shl (8 - rotBits))) and 0xFF
+        val x = invA[s1]
+        gcmOut[i] = ((x xor k1 xor prevCipher) and 0xFF).toByte()
+        prevCipher = b
+      }
+
+      val aad = concatBytes(salt, maskedTag, "A9X_V12".toByteArray(Charsets.US_ASCII))
+      val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+      cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(aesKey, "AES"), GCMParameterSpec(GCM_TAG_BITS, iv))
+      cipher.updateAAD(aad)
+      val compressed = cipher.doFinal(gcmOut)
+      val envelope = decompressZlib(compressed)
+      if (envelope.size < 24) return A9xUnlockResult.Invalid
+      val buf = ByteBuffer.wrap(envelope)
+      val firstShort = buf.short.toInt() and 0xFFFF
+      if (firstShort != A9X_V12_META_SENTINEL) return A9xUnlockResult.Invalid
+      val createdMs = buf.long
+      val expiresMs = buf.long
+      val validityDays = buf.int
+      val nameLen = buf.short.toInt() and 0xFFFF
+      if (expiresMs > 0L && nowEpochMs >= expiresMs) {
+        return A9xUnlockResult.Expired(expiresAtMs = expiresMs, validityDays = validityDays)
+      }
+      if (nameLen > 240 || buf.remaining() < nameLen) return A9xUnlockResult.Invalid
+      val nameBytes = ByteArray(nameLen)
+      buf.get(nameBytes)
+      val origName = String(nameBytes, Charsets.UTF_8)
+      val raw = ByteArray(buf.remaining())
+      buf.get(raw)
+      A9xUnlockResult.Success(
+        data = ArLockDecrypted(
+          originalFileName = origName.ifBlank { "unlocked_file.bin" },
+          rawBytes = raw,
+        ),
+        createdAtMs = createdMs,
+        expiresAtMs = expiresMs,
+        validityDays = validityDays,
+      )
+    } catch (_: Throwable) {
+      A9xUnlockResult.Invalid
+    } finally {
+      aesKey.fill(0)
+      whKey.fill(0)
+      permKey.fill(0)
+      chainKey.fill(0)
+      wStream1.fill(0)
+      wStream2.fill(0)
+      wStream3.fill(0)
+    }
+  }
+
+  private fun tryUnlockA9xV11Result(
+    lockedBytes: ByteArray,
+    masterKey32: ByteArray,
+    nowEpochMs: Long = System.currentTimeMillis(),
+  ): A9xUnlockResult {
+    if (!isA9xV11Bytes(lockedBytes, masterKey32)) return A9xUnlockResult.Invalid
     val maskedTag = lockedBytes.copyOfRange(0, A9X_TAG_SIZE)
     val salt = lockedBytes.copyOfRange(A9X_TAG_SIZE, A9X_TAG_SIZE + SALT_SIZE)
     val ivStart = A9X_TAG_SIZE + SALT_SIZE
@@ -1121,6 +1346,20 @@ object PyLockCipher {
       permKey.fill(0)
       wStream.fill(0)
       wStream2.fill(0)
+    }
+  }
+
+  fun tryUnlockA9xResult(
+    lockedBytes: ByteArray,
+    masterKey32: ByteArray,
+    nowEpochMs: Long = System.currentTimeMillis(),
+  ): A9xUnlockResult {
+    return when {
+      isA9xV12Bytes(lockedBytes, masterKey32) ->
+        tryUnlockA9xV12Result(lockedBytes, masterKey32, nowEpochMs)
+      isA9xV11Bytes(lockedBytes, masterKey32) ->
+        tryUnlockA9xV11Result(lockedBytes, masterKey32, nowEpochMs)
+      else -> A9xUnlockResult.Invalid
     }
   }
 

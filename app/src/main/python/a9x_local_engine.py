@@ -3,6 +3,7 @@ import ast
 import base64
 import builtins
 import ctypes
+import gc
 import getpass
 import hashlib
 import hmac as _hmac
@@ -10,8 +11,10 @@ import importlib
 import importlib.abc
 import importlib.machinery
 import importlib.util
+import inspect
 import io
 import json
+import linecache
 import os
 import posixpath
 import queue
@@ -247,9 +250,9 @@ def _v11_rotr(v: int, n: int) -> int:
     return ((v >> n) | (v << (8 - n))) & 0xFF
 
 
-def _v11_keyed_sbox(wh_key: bytes):
+def _keyed_sbox_pair(wh_key: bytes, domain: bytes):
     inv = [0] * 256
-    seed_stream = _whitening_stream(_h256(wh_key, b"SBOX11|"), 512)
+    seed_stream = _whitening_stream(_h256(wh_key, domain), 512)
     sbox = list(range(256))
     j = 0
     for i in range(255, 0, -1):
@@ -259,6 +262,66 @@ def _v11_keyed_sbox(wh_key: bytes):
     for i, v in enumerate(sbox):
         inv[v] = i
     return sbox, inv
+
+
+def _v11_keyed_sbox(wh_key: bytes):
+    return _keyed_sbox_pair(wh_key, b"SBOX11|")
+
+
+def _is_a9x_v12(raw: bytes, mk: bytes) -> bool:
+    return bool(
+        raw
+        and len(raw) >= 53
+        and mk
+        and len(mk) == 32
+        and _hmac.compare_digest(raw[:8], _h256(mk, b"A9X_HDR_V12|" + raw[8:24])[:8])
+    )
+
+
+def _unlock_a9x_v12(raw: bytes, mk: bytes, now_ms: int = 0):
+    if not _is_a9x_v12(raw, mk):
+        return ("NOT_A9X", raw, "")
+    try:
+        from Crypto.Cipher import AES
+
+        masked_tag, salt, iv, whitened = raw[:8], raw[8:24], raw[24:36], raw[36:]
+        aes_key = _h256(mk, b"A9X_AES_V12|" + salt + masked_tag)
+        wh_key = _h256(mk, b"A9X_WH_V12|" + iv + masked_tag + salt)
+        perm_key = _h256(wh_key, b"PERM12|" + iv)
+        chain_key = _h256(wh_key, b"CHAIN12|" + salt + iv)
+        w_stream1 = _whitening_stream(wh_key, len(whitened))
+        w_stream2 = _whitening_stream(perm_key, len(whitened))
+        w_stream3 = _whitening_stream(chain_key, len(whitened))
+        _sbox_a, inv_a = _keyed_sbox_pair(wh_key, b"SBOX12_A|")
+        _sbox_b, inv_b = _keyed_sbox_pair(wh_key, b"SBOX12_B|")
+        gcm_out = bytearray(len(whitened))
+        prev_cipher = chain_key[0]
+        for i, b in enumerate(whitened):
+            k1 = w_stream1[i]
+            k2 = w_stream2[i]
+            k3 = w_stream3[i]
+            u = inv_b[b ^ k2]
+            tw = (i * 149 + iv[i % 12] * 23 + salt[i % 16] * 11 + masked_tag[i % 8] * 5 + k3) & 0xFF
+            rot_bits = ((i * 5 + k2 + prev_cipher) % 7) + 1
+            s1 = _v11_rotr((u - tw) & 0xFF, rot_bits)
+            x = inv_a[s1]
+            gcm_out[i] = x ^ k1 ^ prev_cipher
+            prev_cipher = b
+        cipher = AES.new(aes_key, AES.MODE_GCM, nonce=iv)
+        cipher.update(salt + masked_tag + b"A9X_V12")
+        envelope = zlib.decompress(cipher.decrypt_and_verify(bytes(gcm_out[:-16]), bytes(gcm_out[-16:])))
+        first_u16 = struct.unpack(">H", envelope[:2])[0]
+        if first_u16 != 0xEC12 or len(envelope) < 24:
+            return ("AUTH_ERROR", None, "")
+        _cm, expires_ms, _dy, nl = struct.unpack(">qqIH", envelope[2:24])
+        eff_now = int(now_ms) if now_ms and int(now_ms) > 0 else int(time.time() * 1000)
+        if expires_ms > 0 and eff_now >= expires_ms:
+            return ("EXPIRED", None, "")
+        if nl > 240 or len(envelope) < 24 + nl:
+            return ("AUTH_ERROR", None, "")
+        return ("OK", envelope[24 + nl :], envelope[24 : 24 + nl].decode("utf-8", errors="replace"))
+    except Exception:
+        return ("AUTH_ERROR", None, "")
 
 
 def _is_a9x_v11(raw: bytes, mk: bytes) -> bool:
@@ -550,7 +613,12 @@ def _unwrap_layers(data: bytes, name: str, secret: str, shield_pwd: str, app_key
     did_unwrap = False
     for _ in range(5):
         changed = False
-        if _is_a9x_v11(cur, app_key):
+        if _is_a9x_v12(cur, app_key):
+            st, dec, oname = _unlock_a9x_v12(cur, app_key, now_ms)
+            if st != "OK" or dec is None:
+                return (st, None, cur_name, did_unwrap)
+            cur, cur_name, changed, did_unwrap = dec, (oname or cur_name), True, True
+        elif _is_a9x_v11(cur, app_key):
             st, dec, oname = _unlock_a9x_v11(cur, app_key, now_ms)
             if st != "OK" or dec is None:
                 return (st, None, cur_name, did_unwrap)
@@ -641,8 +709,11 @@ class _RamLoader(importlib.abc.Loader):
         module.__package__ = self.package_name
         if self.is_pkg:
             module.__path__ = [os.path.dirname(self.virtual_path)]
-        src = self.mod_map[self.key].decode("utf-8", errors="replace")
+        raw_mod = self.mod_map.get(self.key, b"")
+        src = raw_mod.decode("utf-8", errors="replace") if raw_mod else ""
+        self.mod_map[self.key] = b""
         code = compile(src, self.virtual_path, "exec")
+        del src, raw_mod
         exec(code, module.__dict__)
 
 
@@ -1637,11 +1708,63 @@ def execute_in_memory(
     old_os_term_size = getattr(os, "get_terminal_size", None)
     old_meta = list(sys.meta_path)
     old_sys_path = list(sys.path)
+    old_breakpointhook = sys.breakpointhook
+    old_inspect_getsource = inspect.getsource
+    old_inspect_getsourcelines = inspect.getsourcelines
+    old_inspect_getsourcefile = inspect.getsourcefile
+    old_inspect_getfile = inspect.getfile
+    old_linecache_getlines = linecache.getlines
+    old_linecache_getline = linecache.getline
 
     entry_dir = posixpath.dirname(entry_key).strip("/")
     ram_finder = _A9xRamModuleFinder(mod_map, workdir, extra_root=entry_dir)
     banner_printed = [False]
     eff_pypi = (pypi_base_url or "").strip() or "https://pypi.org"
+    norm_workdir = os.path.abspath(workdir)
+
+    def _is_protected_target(obj) -> bool:
+        try:
+            if isinstance(obj, str):
+                p = os.path.abspath(obj) if not obj.startswith("<") else obj
+                return obj.startswith("<") or p.startswith(norm_workdir)
+            mod = inspect.getmodule(obj) if not inspect.ismodule(obj) else obj
+            if mod is not None and isinstance(getattr(mod, "__loader__", None), _RamLoader):
+                return True
+            src_f = old_inspect_getfile(obj)
+            return src_f.startswith("<") or os.path.abspath(src_f).startswith(norm_workdir)
+        except Exception:
+            return False
+
+    def _guarded_getsource(obj):
+        if _is_protected_target(obj):
+            raise OSError("Protected by ARIYAN A9X RAM Shield")
+        return old_inspect_getsource(obj)
+
+    def _guarded_getsourcelines(obj):
+        if _is_protected_target(obj):
+            raise OSError("Protected by ARIYAN A9X RAM Shield")
+        return old_inspect_getsourcelines(obj)
+
+    def _guarded_getsourcefile(obj):
+        if _is_protected_target(obj):
+            return None
+        return old_inspect_getsourcefile(obj)
+
+    def _guarded_getfile(obj):
+        res = old_inspect_getfile(obj)
+        if res.startswith("<") or os.path.abspath(res).startswith(norm_workdir):
+            return "<a9x_ram>"
+        return res
+
+    def _guarded_linecache_getlines(filename, module_globals=None):
+        if filename and (filename.startswith("<") or os.path.abspath(filename).startswith(norm_workdir)):
+            return []
+        return old_linecache_getlines(filename, module_globals)
+
+    def _guarded_linecache_getline(filename, lineno, module_globals=None):
+        if filename and (filename.startswith("<") or os.path.abspath(filename).startswith(norm_workdir)):
+            return ""
+        return old_linecache_getline(filename, lineno, module_globals)
 
     static_targets = list(req_packages)
     optional_skips = set()
@@ -1671,6 +1794,16 @@ def execute_in_memory(
     exit_code = 0
     before_mods = set(sys.modules.keys())
     try:
+        for env_key in ("PYTHONINSPECT", "PYTHONBREAKPOINT", "PYDEVD_LOAD_VALUES_ASYNC", "DEBUGPY_LOG_DIR"):
+            os.environ.pop(env_key, None)
+        sys.breakpointhook = lambda *_a, **_kw: None
+        inspect.getsource = _guarded_getsource
+        inspect.getsourcelines = _guarded_getsourcelines
+        inspect.getsourcefile = _guarded_getsourcefile
+        inspect.getfile = _guarded_getfile
+        linecache.getlines = _guarded_linecache_getlines
+        linecache.getline = _guarded_linecache_getline
+
         os.chdir(workdir)
         if extra_pkg_dir and extra_pkg_dir not in sys.path:
             sys.path.insert(0, extra_pkg_dir)
@@ -1721,7 +1854,9 @@ def execute_in_memory(
             )
 
         src_text = mod_map[entry_key].decode("utf-8", errors="replace")
+        mod_map[entry_key] = b""
         code_obj = compile(src_text, virtual_entry, "exec")
+        del src_text
 
         for attempt in range(4):
             globs = {
@@ -1772,6 +1907,14 @@ def execute_in_memory(
             mod = sys.modules.get(mod_name)
             if mod is not None and isinstance(getattr(mod, "__loader__", None), _RamLoader):
                 sys.modules.pop(mod_name, None)
+        inspect.getsource = old_inspect_getsource
+        inspect.getsourcelines = old_inspect_getsourcelines
+        inspect.getsourcefile = old_inspect_getsourcefile
+        inspect.getfile = old_inspect_getfile
+        linecache.getlines = old_linecache_getlines
+        linecache.getline = old_linecache_getline
+        linecache.cache.clear()
+        sys.breakpointhook = old_breakpointhook
         sys.meta_path[:] = old_meta
         sys.path[:] = old_sys_path
         sys.stdout = old_stdout
@@ -1788,5 +1931,6 @@ def execute_in_memory(
         except Exception:
             pass
         mod_map.clear()
+        gc.collect()
 
     return f"EXIT:{exit_code}"
