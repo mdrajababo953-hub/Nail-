@@ -396,7 +396,7 @@ internal object RuntimeVault {
     )
   }
 
-  private fun computeKotlinV7Share(
+  internal fun computeKotlinV7Share(
     appName: String,
     pkgName: String,
     lut: ByteArray,

@@ -389,6 +389,36 @@ class SecurityHardeningRobolectricTest {
       "mdariyan47484@gmail.com",
       RuntimeVault.resolveAdminEmail(context),
     )
+
+    // Non-bypassed check: run real PureShieldFallback cryptographic checks (no Robolectric short-circuit)
+    assertTrue(
+      "PureShieldFallback.verifyIdentity failed against current strings.xml/assets",
+      NativeShieldBridge.verifyPureShieldFallbackForTest(context),
+    )
+    val appName = context.getString(R.string.app_name)
+    val pkgName = context.packageName
+    val lut = RuntimeVault.loadLutAssetBytes(context)
+    val bundle = RuntimeVault.resolveVerifiedBundleWithLut(appName, pkgName, lut)
+    assertNotNull(bundle)
+    val endpoints = NativeShieldBridge.unsealPureEndpointsForTest(appName, pkgName, lut)
+    assertNotNull(endpoints)
+    assertEquals(3, endpoints!!.size)
+    assertTrue(bundle!!.endpoints.contentEquals(endpoints))
+
+    val kotlinShare = RuntimeVault.computeKotlinV7Share(appName, pkgName, lut)
+    val v7Master = NativeShieldBridge.unsealPureV7MasterForTest(appName, pkgName, lut, kotlinShare)
+    assertNotNull(v7Master)
+    assertEquals(32, v7Master!!.size)
+    val a9xBytes = context.assets.open("a9x_094.A9x").use { it.readBytes() }
+    assertTrue(PyLockCipher.isA9xLegacyAssetBytes(a9xBytes, v7Master))
+    val unlockedGateway = PyLockCipher.tryUnlockA9xLegacyAssetBytes(a9xBytes, v7Master)
+    assertNotNull(unlockedGateway)
+    assertEquals("gateway.json", unlockedGateway!!.originalFileName)
+    val gwUrl = org.json.JSONObject(String(unlockedGateway.rawBytes, Charsets.UTF_8))
+      .optString("endpoint_url", "")
+      .trim()
+    assertTrue(gwUrl.startsWith("https://"))
+    assertTrue(RuntimeVault.isEmbeddedVercelUrlValid(gwUrl))
   }
 
   @Test
@@ -805,6 +835,14 @@ class SecurityHardeningRobolectricTest {
     IntegrityGuard.triggerPermanentCrackBlock(
       context,
       "Modified or unreadable encrypted Firebase vault.",
+    )
+    assertTrue(IntegrityGuard.isTamperLocked(context))
+    assertNull(IntegrityGuard.verifyWithReason(context))
+    assertFalse(IntegrityGuard.isTamperLocked(context))
+
+    IntegrityGuard.triggerPermanentCrackBlock(
+      context,
+      "Native security shield or language integrity check failed.",
     )
     assertTrue(IntegrityGuard.isTamperLocked(context))
     assertNull(IntegrityGuard.verifyWithReason(context))
